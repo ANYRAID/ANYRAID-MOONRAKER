@@ -22,6 +22,7 @@ from unittest.mock import AsyncMock, patch
 import libnacl
 
 from moonraker.common import APITransport, RequestType, SCREEN_START_INTENT, WebRequest
+from moonraker.common import KlippyState, UserInfo
 from moonraker.components.database import MoonrakerDatabase
 from moonraker.components.history import History
 from moonraker.components.history_association import HistoryAssociation
@@ -295,6 +296,138 @@ class ScreenHistoryAssociationTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(proof["startId"], intent["startId"])
                 self.assert_proof_signature(proof)
 
+    async def dispatch_as(self, moon, intent, username):
+        request = WebRequest(
+            START, {SCREEN_START_INTENT: intent}, RequestType.POST,
+            user=UserInfo(username, ""),
+        )
+        return await moon.server.endpoints[START][1](request)
+
+    async def test_signed_user_follows_receipt_before_or_after_ack(self):
+        self.enable_dispatch()
+        for order in ("ack-first", "ack-last", "lost-ack"):
+            with self.subTest(order=order):
+                async with self.instance(self.directory / order) as moon:
+                    generation = await moon.generation()
+                    intent = self.signed_intent(generation)
+                    receipt = self.receipt(generation)
+
+                    async def notify(_request):
+                        if order != "ack-first":
+                            await moon.start(receipt)
+                            await moon.complete()
+                            # A second client starts the same file before the
+                            # first HTTP caller receives its delayed response.
+                            await moon.start()
+                        if order == "lost-ack":
+                            raise ServerError("Lost Klippy response", 503)
+                        return "ok"
+
+                    async with self.capture_klippy_start(moon, side_effect=notify):
+                        if order == "lost-ack":
+                            with self.assertRaises(ServerError):
+                                await self.dispatch_as(moon, intent, "first")
+                        else:
+                            await self.dispatch_as(moon, intent, "first")
+                    if order == "ack-first":
+                        await moon.start(receipt)
+                        await moon.complete()
+                        await moon.start()
+                    await moon.complete()
+                    ordinary, signed = await moon.rows()
+                    self.assert_unbound(ordinary)
+                    self.assertEqual(ordinary["user"], "No User")
+                    self.assertEqual(signed["user"], "first")
+                    self.assert_proof_signature(await moon.proof(generation, signed))
+
+    async def test_signed_user_needs_exact_receipt_and_a_new_binding(self):
+        self.enable_dispatch()
+        async with self.instance() as moon:
+            generation = await moon.generation()
+            intent = self.signed_intent(generation)
+            async with self.capture_klippy_start(moon, return_value="ok"):
+                await self.dispatch_as(moon, intent, "first")
+            await moon.start(self.receipt(generation, fileSha256="a" * 64))
+            await moon.complete()
+            (different,) = await moon.rows()
+            self.assertEqual(different["user"], "No User")
+            async with self.capture_klippy_start(moon, return_value="ok"):
+                await self.dispatch_as(moon, intent, "second")
+            await moon.start(self.receipt(generation))
+            await moon.complete()
+            replay, _ = await moon.rows()
+            self.assert_unbound(replay)
+            self.assertEqual(replay["user"], "No User")
+
+    async def test_signed_ack_does_not_set_username_without_receipt(self):
+        self.enable_dispatch()
+        async with self.instance() as moon:
+            intent = self.signed_intent(await moon.generation())
+            async with self.capture_klippy_start(moon, return_value="ok"):
+                await self.dispatch_as(moon, intent, "signed-user")
+            await moon.start()
+            await moon.complete()
+            async with self.capture_klippy_start(moon, return_value="ok"):
+                await moon.server.components["klippy_apis"].start_print(
+                    FILENAME, user=UserInfo("ordinary-user", "")
+                )
+            await moon.start()
+            await moon.complete()
+            legacy, unsigned = await moon.rows()
+            self.assertEqual(unsigned["user"], "No User")
+            self.assertEqual(legacy["user"], "ordinary-user")
+
+    async def test_disconnect_expiry_and_duplicate_callers_clear_attribution(self):
+        self.enable_dispatch()
+        for case in ("disconnect", "expiry", "duplicate"):
+            with self.subTest(case=case):
+                async with self.instance(self.directory / case) as moon:
+                    generation = await moon.generation()
+                    intent = self.signed_intent(generation)
+                    receipt = self.receipt(generation)
+                    async with self.capture_klippy_start(moon, return_value="ok"):
+                        await self.dispatch_as(moon, intent, "first")
+                        if case == "duplicate":
+                            await self.dispatch_as(moon, intent, "second")
+                    if case == "disconnect":
+                        await moon.klippy._on_connection_closed()
+                        snapshot = {"print_stats": {
+                            "state": "standby", "filename": FILENAME,
+                            RECEIPT_KEY: receipt,
+                        }}
+                        with patch.object(
+                            moon.klippy.klippy_apis, "subscribe_objects",
+                            return_value=snapshot
+                        ):
+                            await moon.job_state._handle_started(KlippyState.READY)
+                        self.assertNotIn(RECEIPT_KEY, moon.job_state.get_last_stats())
+                        self.assertEqual(await moon.rows(), [])
+                    if case == "expiry":
+                        expiry = intent["expiresAt"]
+                        with patch.object(time, "time", return_value=expiry):
+                            await moon.start(receipt)
+                    else:
+                        await moon.start(receipt)
+                    await moon.complete()
+                    (bound,) = await moon.rows()
+                    self.assertEqual(bound["user"], "No User")
+                    self.assert_proof_signature(await moon.proof(generation, bound))
+
+    async def test_legacy_completion_event_cannot_overwrite_signed_user(self):
+        self.enable_dispatch()
+        async with self.instance() as moon:
+            generation = await moon.generation()
+            async with self.capture_klippy_start(moon, return_value="ok"):
+                await self.dispatch_as(moon, self.signed_intent(generation), "signed")
+            await moon.start(self.receipt(generation))
+            await moon.server.send_event(
+                "klippy_apis:job_start_complete", UserInfo("unrelated", "")
+            )
+            await moon.complete()
+            (bound,) = await moon.rows()
+            self.assertEqual(bound["user"], "signed")
+            self.assert_proof_signature(await moon.proof(generation, bound))
+
     async def test_invalid_signed_start_and_raw_metadata_are_never_forwarded(self):
         self.enable_dispatch()
         async with self.instance() as moon:
@@ -388,14 +521,66 @@ class ScreenHistoryAssociationTest(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(PROOF, moon.server.endpoints)
             path = moon.database.database_path
 
-        # Recreate the pre-feature table schema while retaining the real
-        # history record and the database's existing registration metadata.
+        # An installation without the optional section must still accept the
+        # 12 positional values that the pre-feature release writes on rollback.
+        async with self.instance(enabled=False) as moon:
+            self.assertEqual(moon.history.history_table.version, 1)
+            self.assertEqual(await moon.rows(), [row])
         with closing(sqlite3.connect(path)) as conn, conn:
-            conn.execute("ALTER TABLE job_history DROP COLUMN history_row_id")
-            conn.execute("UPDATE table_registry SET version=1 WHERE name='job_history'")
+            self.assertEqual(conn.execute(
+                "SELECT version FROM table_registry WHERE name='job_history'"
+            ).fetchone(), (1,))
+            conn.execute(
+                "REPLACE INTO job_history VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (None, "legacy", FILENAME, "completed", 1., 2., 0., 1., 0.,
+                 b"{}", b"[]", "default")
+            )
+        async with self.instance(enabled=False) as moon:
+            legacy, original = await moon.rows()
+            self.assertEqual(original, row)
+            self.assertEqual(legacy["user"], "legacy")
         async with self.instance() as moon:
-            (migrated,) = await moon.rows()
-            self.assertEqual(row, migrated)
+            self.assertEqual(moon.history.history_table.version, 2)
+            self.assertEqual(await moon.rows(), [legacy, row])
+
+    async def test_disabled_writer_preserves_previously_enabled_history(self):
+        async with self.instance() as moon:
+            generation = await moon.generation()
+            await moon.start(self.receipt(generation))
+            await moon.complete()
+            (bound,) = await moon.rows()
+        async with self.instance(enabled=False) as moon:
+            self.assertEqual(moon.history.history_table.version, 2)
+            self.assertNotIn(PROOF, moon.server.endpoints)
+            await moon.start()
+            await moon.complete()
+            ordinary, hidden = await moon.rows()
+            self.assertEqual(ordinary["status"], "completed")
+            for row in (ordinary, hidden):
+                self.assert_unbound(row)
+                self.assertNotIn("history_row_id", row)
+        async with self.instance() as moon:
+            self.assertEqual(generation, await moon.generation())
+            self.assertEqual(await moon.rows(), [ordinary, bound])
+            self.assert_proof_signature(await moon.proof(generation, bound))
+
+    async def test_deleting_active_job_does_not_resurrect_it_on_finish(self):
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                directory = self.directory / str(enabled)
+                async with self.instance(directory, enabled=enabled) as moon:
+                    await moon.start()
+                    (active,) = await moon.rows()
+                    await moon.server.request(
+                        HISTORY_JOB, RequestType.DELETE, uid=active["job_id"]
+                    )
+                    await moon.complete()
+                    self.assertEqual(await moon.rows(), [])
+                    await moon.start()
+                    await moon.complete()
+                    (next_job,) = await moon.rows()
+                    self.assertEqual(next_job["job_id"], active["job_id"])
+                    self.assertEqual(next_job["status"], "completed")
 
     async def test_same_file_with_stale_receipt_never_claims_an_intent(self):
         async with self.instance() as moon:

@@ -100,7 +100,7 @@ class KlippyAPI(APITransport):
         if history.association is None:
             raise self.server.error("Screen print dispatch unavailable", 503)
         intent = await history.association.authenticate_dispatch(
-            args[SCREEN_START_INTENT]
+            args[SCREEN_START_INTENT], user.username if user is not None else None
         )
         logging.info("Requesting signed Screen Job Start")
         result = await self._send_klippy_request(
@@ -108,7 +108,6 @@ class KlippyAPI(APITransport):
         )
         if result != "ok":
             raise self.server.error("Unconfirmed screen print dispatch", 502)
-        self.server.send_event("klippy_apis:job_start_complete", user)
         return result
 
     async def _gcode_restart(self, web_request: WebRequest) -> str:

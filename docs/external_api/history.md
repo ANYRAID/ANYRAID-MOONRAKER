@@ -468,6 +468,16 @@ keys must be separate. Provision the same dispatch public key at the Klippy
 host and the matching issuer public key here. Existing proof-only installations
 can leave this option unset.
 
+An installation that has never enabled this section keeps the original
+12-column history table (version 1). Older releases can continue to write to
+it. Back up the database before first enabling the section. Enabling it adds a
+nullable row identifier and registers the history table as version 2. Removing
+the section later disables proofs and signed dispatch while retaining the
+extended table, existing row identities and consumed starts. This version can
+still record ordinary jobs in that database. To roll back to a release whose
+writer expects 12 columns, restore a pre-upgrade backup before starting it.
+Keep a separate backup of any jobs recorded since the upgrade.
+
 The signed launch intent has the same eight fields as the receipt below,
 followed by `expiresAt` as an integer Unix timestamp in seconds. It must be
 in the future and at most 300 seconds ahead of the verifier's clock. Sign
@@ -491,6 +501,14 @@ base64url Ed25519 signature as `signature`. The authority ID is the lowercase
 SHA-256 hex digest of the proof public key in DER SubjectPublicKeyInfo format.
 The digest of the started file is attested by the launch issuer. Stock Klippy
 does not supply this receipt. Ordinary jobs continue to appear in history.
+
+For signed starts, the requesting Moonraker username is recorded only when
+the receipt matches all eight fields of a verified dispatch and the binding
+is committed. The notification may arrive before the response or after it.
+A response by itself never gives a username to the next job. Duplicate
+callers, expiry of the pending intent or a disconnect leave the user as
+`No User` if the receipt arrives later. A valid issuer receipt can still
+establish the history binding independently of the username.
 
 `GET /server/history/association` returns the configured origin, current
 `databaseGeneration` and `authorityKeyId`. History list and individual job

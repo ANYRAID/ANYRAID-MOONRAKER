@@ -13,7 +13,7 @@ import re
 import sqlite3
 import stat
 import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from ..common import RequestType, SqlTableDefinition
 
@@ -44,6 +44,12 @@ _PROOF_FIELDS = (
     "origin", "jobId", "challenge", "databaseGeneration", "rowId"
 )
 _SPKI_ED25519_PREFIX = bytes.fromhex("302a300506032b6570032100")
+
+
+class _DispatchUser(NamedTuple):
+    expires_at: int
+    fingerprint: bytes
+    username: str | None
 
 
 class HistoryBindingsDefinition(SqlTableDefinition):
@@ -82,6 +88,10 @@ def _message(domain: bytes, fields: tuple[str, ...], value: dict[str, Any]) -> b
 
 def _base64url(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _start_fingerprint(value: dict[str, Any]) -> bytes:
+    return hashlib.sha256(_message(b"", _RECEIPT_FIELDS, value)).digest()
 
 
 def _verify_signature(
@@ -127,6 +137,7 @@ class HistoryAssociation:
         self.server = config.get_server()
         self.database = database
         self.history_table = history_table
+        self._dispatch_users: dict[str, _DispatchUser] = {}
         self.origin: str = config.get("origin")
         origin_match = _ORIGIN.fullmatch(self.origin)
         port = int(origin_match[1]) if origin_match else 0
@@ -192,7 +203,9 @@ class HistoryAssociation:
             return dict(receipt)
         return None
 
-    async def authenticate_dispatch(self, intent: Any) -> dict[str, Any]:
+    async def authenticate_dispatch(
+        self, intent: Any, username: str | None = None
+    ) -> dict[str, Any]:
         if self.dispatch_verifier is None:
             raise self.server.error("Screen print dispatch unavailable", 503)
         now = int(time.time())
@@ -213,18 +226,42 @@ class HistoryAssociation:
         )
         if intent["databaseGeneration"] != generation:
             raise self.server.error("Screen print history generation changed", 409)
+        # The notification can precede the RPC response or outlive it. Keep
+        # attribution local to the exact signed request, never the next job.
+        self._dispatch_users = {
+            key: entry for key, entry in self._dispatch_users.items()
+            if entry.expires_at > now
+        }
+        start_id = intent["startId"]
+        if start_id in self._dispatch_users:
+            # Two callers presented the same start. Neither can claim it.
+            username = None
+        self._dispatch_users[start_id] = _DispatchUser(
+            intent["expiresAt"], _start_fingerprint(intent), username
+        )
         return dict(intent)
+
+    def clear_dispatch_users(self) -> None:
+        self._dispatch_users.clear()
+
+    def take_dispatch_user(self, receipt: dict[str, str]) -> str | None:
+        entry = self._dispatch_users.pop(receipt["startId"], None)
+        if entry is None or entry.expires_at <= int(time.time()):
+            return None
+        if entry.fingerprint != _start_fingerprint(receipt):
+            return None
+        return entry.username
 
     def record_binding(
         self, conn: sqlite3.Connection, row_id: str, job_id: int,
         receipt: dict[str, str]
-    ) -> None:
+    ) -> bool:
         try:
             generation = self.database.require_history_generation(conn)
         except self.server.error:
-            return
+            return False
         if generation != receipt["databaseGeneration"]:
-            return
+            return False
         # Keep consumed receipts after deletion. An old job ID can be reused,
         # but it cannot match the immutable row ID on a new history row.
         consumed = conn.execute(
@@ -233,7 +270,7 @@ class HistoryAssociation:
             (generation, receipt["startId"], receipt["backendEpoch"], receipt["taskId"])
         ).fetchone()
         if consumed is not None:
-            return
+            return False
         cursor = conn.execute(
             f"INSERT INTO {BINDINGS_TABLE} VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
@@ -244,6 +281,7 @@ class HistoryAssociation:
         )
         if cursor.rowcount != 1:
             raise self.server.error("Unable to insert screen history binding", 500)
+        return True
 
     def read_jobs(
         self, conn: sqlite3.Connection, sql: str, args: list[Any]

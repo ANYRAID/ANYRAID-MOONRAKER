@@ -125,10 +125,9 @@ class TotalsSqlDefinition(SqlTableDefinition):
             except Exception:
                 pass
 
-class HistorySqlDefinition(SqlTableDefinition):
-    name = HIST_TABLE
-    prototype = (
-        f"""
+def _history_prototype(with_row_id: bool) -> str:
+    extra = f",\n            {HISTORY_ROW_ID} TEXT" if with_row_id else ""
+    return f"""
         {HIST_TABLE} (
             job_id INTEGER PRIMARY KEY ASC,
             user TEXT NOT NULL,
@@ -141,12 +140,14 @@ class HistorySqlDefinition(SqlTableDefinition):
             filament_used REAL NOT NULL,
             metadata pyjson,
             auxiliary_data pyjson NOT NULL,
-            instance_id TEXT NOT NULL,
-            {HISTORY_ROW_ID} TEXT
+            instance_id TEXT NOT NULL{extra}
         )
         """
-    )
-    version = 2
+
+class HistorySqlDefinition(SqlTableDefinition):
+    name = HIST_TABLE
+    prototype = _history_prototype(False)
+    version = 1
 
     def _get_entry_item(
         self, entry: Dict[str, Any], name: str, default: Any = 0.
@@ -157,14 +158,8 @@ class HistorySqlDefinition(SqlTableDefinition):
         return val
 
     def migrate(self, last_version: int, db_provider: DBProviderWrapper) -> None:
-        conn = db_provider.connection
-        columns = {row[1] for row in conn.execute(f"PRAGMA table_info({HIST_TABLE})")}
-        if HISTORY_ROW_ID not in columns:
-            with conn:
-                conn.execute(
-                    f"ALTER TABLE {HIST_TABLE} ADD COLUMN {HISTORY_ROW_ID} TEXT"
-                )
         if last_version == 0:
+            conn = db_provider.connection
             for batch in db_provider.iter_namespace("history", 1000):
                 conv_vals: List[Tuple[Any, ...]] = []
                 entry: Dict[str, Any]
@@ -188,8 +183,7 @@ class HistorySqlDefinition(SqlTableDefinition):
                                 self._get_entry_item(entry, "filament_used"),
                                 self._get_entry_item(entry, "metadata", {}),
                                 self._get_entry_item(entry, "auxiliary_data", []),
-                                "default",
-                                None
+                                "default"
                             )
                         )
                     except KeyError:
@@ -199,10 +193,28 @@ class HistorySqlDefinition(SqlTableDefinition):
                 placeholders = ",".join("?" * len(conv_vals[0]))
                 with conn:
                     conn.executemany(
-                        f"INSERT INTO {HIST_TABLE} VALUES({placeholders})",
+                        f"INSERT INTO {HIST_TABLE} (job_id, user, filename, status, "
+                        "start_time, end_time, print_duration, total_duration, "
+                        "filament_used, metadata, auxiliary_data, instance_id) "
+                        f"VALUES({placeholders})",
                         conv_vals
                     )
             db_provider.wipe_local_namespace("history")
+
+class AssociatedHistorySqlDefinition(HistorySqlDefinition):
+    name = HIST_TABLE
+    prototype = _history_prototype(True)
+    version = 2
+
+    def migrate(self, last_version: int, db_provider: DBProviderWrapper) -> None:
+        conn = db_provider.connection
+        columns = {row[1] for row in conn.execute(f"PRAGMA table_info({HIST_TABLE})")}
+        if HISTORY_ROW_ID not in columns:
+            with conn:
+                conn.execute(
+                    f"ALTER TABLE {HIST_TABLE} ADD COLUMN {HISTORY_ROW_ID} TEXT"
+                )
+        super().migrate(last_version, db_provider)
 
 class History:
     def __init__(self, config: ConfigHelper) -> None:
@@ -213,10 +225,21 @@ class History:
         FieldTracker.class_init(self)
         self.auxiliary_fields: List[HistoryFieldData] = []
         database: DBComp = self.server.lookup_component("database")
-        self.history_table = database.register_table(HistorySqlDefinition())
+        # Keep the old positional INSERT compatible until the first opt-in.
+        # Disabling the feature later must preserve existing immutable row IDs.
+        enabled = config.has_section(CONFIG_SECTION)
+        conn = database.get_provider_wrapper().connection
+        self.has_row_ids = enabled or any(
+            row[1] == HISTORY_ROW_ID
+            for row in conn.execute(f"PRAGMA table_info({HIST_TABLE})")
+        )
+        self.history_table = database.register_table(
+            AssociatedHistorySqlDefinition() if self.has_row_ids
+            else HistorySqlDefinition()
+        )
         self.totals_table = database.register_table(TotalsSqlDefinition())
         self.association: HistoryAssociation | None = None
-        if config.has_section(CONFIG_SECTION):
+        if enabled:
             self.association = HistoryAssociation(
                 config.getsection(CONFIG_SECTION), database, HIST_TABLE
             )
@@ -251,6 +274,7 @@ class History:
         self.current_job: Optional[PrinterJob] = None
         self.current_job_id: Optional[int] = None
         self.current_history_row_id: Optional[str] = None
+        self._has_start_receipt = False
         self.job_user: str = "No User"
         self.job_paused: bool = False
 
@@ -425,6 +449,8 @@ class History:
                 await self.finish_job("cancelled", prev_stats)
 
     def _on_job_requested(self, user: Optional[UserInfo]) -> None:
+        if self._has_start_receipt:
+            return
         username = user.username if user is not None else "No User"
         self.job_user = username
         if self.current_job is not None:
@@ -438,6 +464,8 @@ class History:
 
     async def _finish_from_last_stats(self, status: str) -> None:
         async with self.job_state_lock:
+            if self.association is not None:
+                self.association.clear_dispatch_users()
             jstate: JobState = self.server.lookup_component("job_state")
             await self.finish_job(status, jstate.get_last_stats())
 
@@ -446,6 +474,11 @@ class History:
             self.current_job = job
             self.current_job_id = None
             self.current_history_row_id = str(uuid.uuid4())
+            self._has_start_receipt = (
+                self.association is not None and raw_receipt is not None
+            )
+            if self._has_start_receipt:
+                self.job_user = "No User"
             self.current_job.user = self.job_user
             self.grab_job_metadata()
             for field in self.auxiliary_fields:
@@ -491,40 +524,61 @@ class History:
             "default"
         ]
         association = self.association
+        signed_user = (
+            association.take_dispatch_user(receipt)
+            if receipt is not None and association is not None else None
+        )
 
-        def _save(conn: sqlite3.Connection) -> tuple[bool, Optional[int]]:
+        def _save(conn: sqlite3.Connection) -> tuple[bool, Optional[int], bool]:
             # The provider executes both writes together on its SQLite thread.
             # Another component may have queued its SQL but not its commit yet.
             if conn.in_transaction:
-                return False, None
+                return False, None, False
             conn.execute("BEGIN IMMEDIATE")
             with conn:
                 if job_id is not None:
+                    if self.has_row_ids:
+                        match = f"{HISTORY_ROW_ID}=?"
+                        identity: str | float = row_id
+                    else:
+                        match = "start_time=? AND status='in_progress'"
+                        identity = job.start_time
                     cursor = conn.execute(
                         f"UPDATE {HIST_TABLE} SET user=?, filename=?, status=?, "
                         "start_time=?, end_time=?, print_duration=?, total_duration=?, "
                         "filament_used=?, metadata=?, auxiliary_data=?, instance_id=? "
-                        f"WHERE job_id=? AND {HISTORY_ROW_ID}=?",
-                        [*values, job_id, row_id]
+                        f"WHERE job_id=? AND {match}",
+                        [*values, job_id, identity]
                     )
-                    return True, job_id if cursor.rowcount else None
-                placeholders = ",".join("?" * (len(values) + 2))
+                    return True, job_id if cursor.rowcount else None, False
+                params = [None, *values]
+                if self.has_row_ids:
+                    params.append(row_id)
+                placeholders = ",".join("?" * len(params))
                 cursor = conn.execute(
-                    f"INSERT INTO {HIST_TABLE} VALUES ({placeholders})",
-                    [None, *values, row_id]
+                    f"INSERT INTO {HIST_TABLE} VALUES ({placeholders})", params
                 )
                 new_id = cursor.lastrowid
                 if cursor.rowcount != 1 or new_id is None:
                     raise self.server.error("Unable to insert job history", 500)
-                if receipt is not None and association is not None:
-                    association.record_binding(conn, row_id, new_id, receipt)
-                return True, new_id
+                bound = (
+                    receipt is not None and association is not None
+                    and association.record_binding(conn, row_id, new_id, receipt)
+                )
+                if bound and signed_user is not None:
+                    conn.execute(
+                        f"UPDATE {HIST_TABLE} SET user=? WHERE job_id=? "
+                        f"AND {HISTORY_ROW_ID}=?", (signed_user, new_id, row_id)
+                    )
+                return True, new_id, bound
 
         for delay in (0, 0.01, 0.05, 0.1):
             if delay:
                 await sleep(delay)
-            saved, saved_id = await self.history_table.queue_callback(_save)
+            saved, saved_id, bound = await self.history_table.queue_callback(_save)
             if saved:
+                if bound and signed_user is not None:
+                    self.job_user = job.user = signed_user
                 return saved_id
         raise self.server.error("Job history database is busy", 503)
 
@@ -574,6 +628,7 @@ class History:
         self.current_job = None
         self.current_job_id = None
         self.current_history_row_id = None
+        self._has_start_receipt = False
         self.job_user = "No User"
 
     async def get_job(
