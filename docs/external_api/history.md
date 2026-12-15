@@ -531,3 +531,30 @@ support is required for this optional feature. The generation anchor and databas
 trusted local storage administration. Rolling back the whole host, or rewriting
 the live file in place outside Moonraker while preserving all identity
 markers, requires independent revocation of trust before the reader reconnects.
+
+### Isolated cancellation receipts
+
+With history association enabled, each new signed binding also stores a
+fingerprint of the eight start fields in the same transaction. Older rows
+remain eligible for start proofs only. The isolated adapter can supply one
+issuer-signed cancellation receipt via the internal `record_cancel_receipt`
+method. This method has no public write endpoint. The receipt signs the
+eight start fields followed by `operationId`, `intentSha256`, `issuerEpoch`
+and `result` under the domain `screen-history-cancel-receipt-v1`. The digest
+covers the signed cancellation message before the signature is added.
+The issuer epoch identifies the Klippy instance. The only accepted result
+is `handler_returned`. Replays cannot replace the stored receipt.
+
+For a read-only check, POST the same five challenge fields used by the
+association endpoint, plus `operationId`, to
+`/server/history/cancel_receipt`. The server rechecks the live row, generation,
+file fingerprint and issuer signature. The response signs the eight association
+proof fields in their existing order followed by the four cancellation fields
+above, using domain `screen-history-cancel-proof-v1`. Both domains use the NUL
+separator and compact JSON encoding described above. Readers must supply a new
+challenge, verify the proof and compare the digest with their recorded request.
+
+The isolated bridge exercises this path. Ordinary cancellation does not
+produce this receipt. A returned handler cannot establish that motion stopped,
+heater targets reached zero or cleanup completed. Missing evidence leaves
+the operation unresolved. Do not retry a control request to obtain a receipt.

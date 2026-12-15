@@ -496,6 +496,106 @@ class ScreenHistoryAssociationTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("databaseGeneration", job)
         self.assertNotIn(RECEIPT_KEY, job)
 
+    def cancel_receipt(self, start, **changes):
+        fields = {k: v for k, v in start.items() if k != "signature"}
+        fields.update(operationId="cancel-1", intentSha256="cd" * 32,
+                      issuerEpoch=str(uuid.uuid4()), result="handler_returned")
+        fields.update(changes)
+        message = wire_message(
+            b"screen-history-cancel-receipt-v1\0", list(fields.values())
+        )
+        sig = libnacl.crypto_sign(message, self.issuer_secret)[:64]
+        return {**fields, "signature": b64url(sig)}
+
+    async def cancel_proof(self, moon, row, **changes):
+        args = dict(origin=ORIGIN, jobId=row["job_id"], challenge="ab" * 32,
+                    databaseGeneration=row["databaseGeneration"], rowId=row["rowId"],
+                    operationId="cancel-1")
+        args.update(changes)
+        return await moon.server.request(
+            "/server/history/cancel_receipt", RequestType.POST, **args
+        )
+
+    async def test_cancel_challenge_survives_restart_without_replaying(self):
+        async with self.instance() as moon:
+            start = self.receipt(await moon.generation())
+            await moon.start(start)
+            await moon.complete()
+            row, = await moon.rows()
+            submit = moon.history.association.record_cancel_receipt
+            for changes in (
+                {"taskId": "other"}, {"backendEpoch": "replacement"},
+                {"databaseGeneration": str(uuid.uuid4())},
+                {"startId": str(uuid.uuid4())}, {"fileSha256": "ee" * 32},
+                {"filename": "other.gcode"}, {"result": "stopped"},
+                {"issuerEpoch": "bad"}, {"operationId": ""},
+            ):
+                self.assertFalse(await submit(self.cancel_receipt(start, **changes)))
+            receipt = self.cancel_receipt(start)
+            self.assertFalse(await submit(dict(receipt, operationId="changed")))
+            self.assertTrue(await submit(receipt))
+            self.assertFalse(await submit(receipt))
+            self.assertFalse(await submit(self.cancel_receipt(start)))
+        async with self.instance() as moon:
+            proof = await self.cancel_proof(moon, row)
+            fields = (
+                "origin", "jobId", "challenge", "databaseGeneration", "rowId",
+                "backendEpoch", "taskId", "startId", "operationId", "intentSha256",
+                "issuerEpoch", "result"
+            )
+            self.assertEqual(set(proof), {*fields, "signature"})
+            for key in fields[5:]:
+                self.assertEqual(proof[key], receipt[key])
+            message = wire_message(
+                b"screen-history-cancel-proof-v1\0", [proof[key] for key in fields]
+            )
+            signature = base64.urlsafe_b64decode(proof["signature"] + "==")
+            self.assertEqual(
+                libnacl.crypto_sign_open(signature + message, self.proof_public),
+                message
+            )
+            fresh = await self.cancel_proof(moon, row, challenge="ef" * 32)
+            self.assertNotEqual(fresh["signature"], proof["signature"])
+            for changes in (
+                {"operationId": "cancel-2"}, {"jobId": "000002"},
+                {"rowId": str(uuid.uuid4())}, {"challenge": "bad"},
+                {"databaseGeneration": str(uuid.uuid4())}, {"extra": "field"}
+            ):
+                with self.assertRaises(ServerError):
+                    await self.cancel_proof(moon, row, **changes)
+            await moon.server.request(
+                HISTORY_JOB, RequestType.DELETE, uid=row["job_id"]
+            )
+            with self.assertRaises(ServerError):
+                await self.cancel_proof(moon, row)
+
+    async def test_interrupted_cancel_write_and_corrupt_record_cannot_prove(self):
+        async with self.instance() as moon:
+            start = self.receipt(await moon.generation())
+            await moon.start(start)
+            row, = await moon.rows()
+            receipt = self.cancel_receipt(start)
+            submit = moon.history.association.record_cancel_receipt
+            with closing(sqlite3.connect(moon.database.database_path)) as conn:
+                conn.execute(
+                    "CREATE TRIGGER interrupt BEFORE UPDATE ON "
+                    "screen_history_cancellations BEGIN "
+                    "SELECT RAISE(ABORT, 'interrupted'); END"
+                )
+                with self.assertRaises(sqlite3.Error):
+                    await submit(receipt)
+                conn.execute("DROP TRIGGER interrupt")
+                for damage in (False, True):
+                    if damage:
+                        self.assertTrue(await submit(receipt))
+                        with conn:
+                            conn.execute(
+                                "UPDATE screen_history_cancellations SET receipt=?",
+                                (json.dumps(dict(receipt, intentSha256="ff" * 32)),)
+                            )
+                    with self.assertRaises(ServerError):
+                        await self.cancel_proof(moon, row)
+
     def assert_proof_signature(self, proof):
         fields = (
             "origin", "jobId", "challenge", "databaseGeneration", "rowId",

@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 CONFIG_SECTION = "history screen_association"
 RECEIPT_FIELD = "anyraid_start_receipt"
 BINDINGS_TABLE = "screen_history_bindings"
+CANCEL_TABLE = "screen_history_cancellations"
 HISTORY_ROW_ID = "history_row_id"
 _ORIGIN = re.compile(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})")
 _UUID4 = re.compile(
@@ -43,6 +44,8 @@ _MAX_INTENT_LIFETIME = 300
 _PROOF_FIELDS = (
     "origin", "jobId", "challenge", "databaseGeneration", "rowId"
 )
+_CANCEL_FIELDS = ("operationId", "intentSha256", "issuerEpoch", "result")
+_CANCEL_RECEIPT = (*_RECEIPT_FIELDS, *_CANCEL_FIELDS)
 _SPKI_ED25519_PREFIX = bytes.fromhex("302a300506032b6570032100")
 
 
@@ -73,6 +76,22 @@ class HistoryBindingsDefinition(SqlTableDefinition):
 
     def migrate(self, last_version: int, db_provider: DBProviderWrapper) -> None:
         # The first schema is created by the database during registration.
+        pass
+
+
+class HistoryCancellationDefinition(SqlTableDefinition):
+    name = CANCEL_TABLE
+    prototype = f"""
+        {CANCEL_TABLE} (
+            row_id TEXT PRIMARY KEY NOT NULL,
+            start_fingerprint BLOB NOT NULL,
+            receipt TEXT
+        )
+    """
+    version = 1
+
+    def migrate(self, last_version: int, db_provider: DBProviderWrapper) -> None:
+        # Older bindings lack signed file identity. Never backfill from filenames.
         pass
 
 
@@ -168,6 +187,11 @@ class HistoryAssociation:
         ).hexdigest()
         self.database.enable_history_generation()
         self.database.register_table(HistoryBindingsDefinition())
+        self.database.register_table(HistoryCancellationDefinition())
+        self.server.register_endpoint(
+            "/server/history/cancel_receipt", RequestType.POST,
+            self._handle_cancel_proof
+        )
         self.server.register_endpoint(
             "/server/history/association", RequestType.GET | RequestType.POST,
             self._handle_request
@@ -281,7 +305,59 @@ class HistoryAssociation:
         )
         if cursor.rowcount != 1:
             raise self.server.error("Unable to insert screen history binding", 500)
+        conn.execute(
+            f"INSERT INTO {CANCEL_TABLE} (row_id, start_fingerprint) VALUES (?, ?)",
+            (row_id, _start_fingerprint(receipt))
+        )
         return True
+
+    def _valid_cancel(self, value: Any) -> bool:
+        return (
+            isinstance(value, dict)
+            and value.keys() == {*_CANCEL_RECEIPT, "signature"}
+            and self._matches_start_fields(value)
+            and _matches(_IDENTIFIER, value["operationId"])
+            and _matches(_HEX32, value["intentSha256"])
+            and _matches(_UUID4, value["issuerEpoch"])
+            and value["result"] == "handler_returned"
+            and _verify_signature(
+                self.issuer, b"screen-history-cancel-receipt-v1\0",
+                _CANCEL_RECEIPT, value
+            )
+        )
+
+    async def record_cancel_receipt(self, receipt: Any) -> bool:
+        if not self._valid_cancel(receipt):
+            return False
+        value = dict(receipt)
+
+        def save(conn: sqlite3.Connection) -> bool:
+            if conn.in_transaction:
+                return False
+            conn.execute("BEGIN IMMEDIATE")
+            with conn:
+                generation = self.database.require_history_generation(conn)
+                if generation != value["databaseGeneration"]:
+                    return False
+                row = conn.execute(
+                    f"SELECT row_id, job_id FROM {BINDINGS_TABLE} "
+                    "WHERE database_generation = ? AND start_id = ? "
+                    "AND backend_epoch = ? AND task_id = ?",
+                    (generation, value["startId"], value["backendEpoch"],
+                     value["taskId"])
+                ).fetchone()
+                if row is None or self._lookup_binding(
+                    conn, row["job_id"], row["row_id"], generation
+                ) is None:
+                    return False
+                cursor = conn.execute(
+                    f"UPDATE {CANCEL_TABLE} SET receipt = ? WHERE row_id = ? "
+                    "AND start_fingerprint = ? AND receipt IS NULL",
+                    (json.dumps(value), row["row_id"], _start_fingerprint(value))
+                )
+                return cursor.rowcount == 1
+
+        return await self.database.queue_sql_callback(save)
 
     def read_jobs(
         self, conn: sqlite3.Connection, sql: str, args: list[Any]
@@ -324,6 +400,12 @@ class HistoryAssociation:
             if args:
                 raise self.server.error("Invalid history association request", 400)
             return await self.database.queue_sql_callback(self._describe)
+        job_id = self._challenge_job(args)
+        return await self.database.queue_sql_callback(
+            lambda conn: self._prove(conn, job_id, args)
+        )
+
+    def _challenge_job(self, args: dict[str, Any]) -> int:
         if (
             args.keys() != set(_PROOF_FIELDS) or args["origin"] != self.origin
             or not _matches(_UUID4, args["databaseGeneration"])
@@ -335,9 +417,47 @@ class HistoryAssociation:
         job_id = int(args["jobId"], 16)
         if not 1 <= job_id <= 0x7FFFFFFFFFFFFFFF or f"{job_id:06X}" != args["jobId"]:
             raise self.server.error("Invalid screen history association challenge", 400)
-        return await self.database.queue_sql_callback(
-            lambda conn: self._prove(conn, job_id, args)
-        )
+        return job_id
+
+    async def _handle_cancel_proof(self, request: WebRequest) -> dict[str, str]:
+        args = dict(request.get_args())
+        operation = args.pop("operationId", None)
+        if not _matches(_IDENTIFIER, operation):
+            raise self.server.error("Invalid cancellation challenge", 400)
+        job_id = self._challenge_job(args)
+
+        def prove(conn: sqlite3.Connection) -> dict[str, str]:
+            binding = self._binding(conn, job_id, args)
+            row = conn.execute(
+                f"SELECT start_fingerprint, receipt FROM {CANCEL_TABLE} "
+                "WHERE row_id = ? AND receipt IS NOT NULL", (args["rowId"],)
+            ).fetchone()
+            unavailable = self.server.error("Cancellation receipt unavailable", 404)
+            if row is None:
+                raise unavailable
+            try:
+                receipt = json.loads(row["receipt"])
+            except (ValueError, TypeError):
+                raise unavailable from None
+            if (
+                not self._valid_cancel(receipt)
+                or receipt["operationId"] != operation
+                or _start_fingerprint(receipt) != row["start_fingerprint"]
+                or any(receipt[key] != binding[key] for key in (
+                    "databaseGeneration", "backendEpoch", "taskId", "startId"
+                ))
+            ):
+                raise unavailable
+            binding.update({key: receipt[key] for key in _CANCEL_FIELDS})
+            message = _message(
+                b"screen-history-cancel-proof-v1\0",
+                (*_PROOF_FIELDS, "backendEpoch", "taskId", "startId", *_CANCEL_FIELDS),
+                binding
+            )
+            binding["signature"] = _base64url(self.signer.signature(message))
+            return binding
+
+        return await self.database.queue_sql_callback(prove)
 
     def _describe(self, conn: sqlite3.Connection) -> dict[str, str]:
         return {
@@ -346,7 +466,7 @@ class HistoryAssociation:
             "authorityKeyId": self.authority_key_id
         }
 
-    def _prove(
+    def _binding(
         self, conn: sqlite3.Connection, job_id: int, args: dict[str, str]
     ) -> dict[str, str]:
         generation = self.database.require_history_generation(conn)
@@ -355,12 +475,17 @@ class HistoryAssociation:
         result = self._lookup_binding(conn, job_id, args["rowId"], generation)
         if result is None:
             raise self.server.error("Screen history association unavailable", 404)
-        binding = {
+        return {
             **args,
             "backendEpoch": result["backend_epoch"],
             "taskId": result["task_id"],
             "startId": result["start_id"]
         }
+
+    def _prove(
+        self, conn: sqlite3.Connection, job_id: int, args: dict[str, str]
+    ) -> dict[str, str]:
+        binding = self._binding(conn, job_id, args)
         message = _message(
             b"screen-isolated-history-binding-v1\0",
             (*_PROOF_FIELDS, "backendEpoch", "taskId", "startId"),
