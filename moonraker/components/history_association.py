@@ -26,6 +26,7 @@ CONFIG_SECTION = "history screen_association"
 RECEIPT_FIELD = "anyraid_start_receipt"
 BINDINGS_TABLE = "screen_history_bindings"
 CANCEL_TABLE = "screen_history_cancellations"
+TERMINAL_TABLE = "screen_history_cancel_terminals"
 HISTORY_ROW_ID = "history_row_id"
 _ORIGIN = re.compile(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})")
 _UUID4 = re.compile(
@@ -46,6 +47,13 @@ _PROOF_FIELDS = (
 )
 _CANCEL_FIELDS = ("operationId", "intentSha256", "issuerEpoch", "result")
 _CANCEL_RECEIPT = (*_RECEIPT_FIELDS, *_CANCEL_FIELDS)
+_CANCEL_PROOF = (*_PROOF_FIELDS, "backendEpoch", "taskId", "startId", *_CANCEL_FIELDS)
+_TERMINAL_FIELDS = (
+    "configDigest", "planDigest", "sourceEpoch", "deviceEpoch", "heatIntentSha256",
+    "motion", "heat", "cleanupId", "residual"
+)
+_TERMINAL_RECEIPT = (*_CANCEL_RECEIPT, *_TERMINAL_FIELDS)
+_TERMINAL_PROOF = (*_CANCEL_PROOF, "filename", "fileSha256", *_TERMINAL_FIELDS)
 _SPKI_ED25519_PREFIX = bytes.fromhex("302a300506032b6570032100")
 
 
@@ -92,6 +100,23 @@ class HistoryCancellationDefinition(SqlTableDefinition):
 
     def migrate(self, last_version: int, db_provider: DBProviderWrapper) -> None:
         # Older bindings lack signed file identity. Never backfill from filenames.
+        pass
+
+
+class HistoryCancelTerminalDefinition(SqlTableDefinition):
+    name = TERMINAL_TABLE
+    prototype = f"""
+        {TERMINAL_TABLE} (
+            row_id TEXT PRIMARY KEY NOT NULL,
+            operation_id TEXT UNIQUE NOT NULL,
+            cleanup_id TEXT UNIQUE NOT NULL,
+            receipt TEXT NOT NULL
+        )
+    """
+    version = 1
+
+    def migrate(self, last_version: int, db_provider: DBProviderWrapper) -> None:
+        # Existing handler receipts cannot supply terminal evidence.
         pass
 
 
@@ -188,6 +213,11 @@ class HistoryAssociation:
         self.database.enable_history_generation()
         self.database.register_table(HistoryBindingsDefinition())
         self.database.register_table(HistoryCancellationDefinition())
+        self.database.register_table(HistoryCancelTerminalDefinition())
+        self.server.register_endpoint(
+            "/server/history/cancel_terminal", RequestType.POST,
+            self._handle_terminal_proof
+        )
         self.server.register_endpoint(
             "/server/history/cancel_receipt", RequestType.POST,
             self._handle_cancel_proof
@@ -311,23 +341,42 @@ class HistoryAssociation:
         )
         return True
 
-    def _valid_cancel(self, value: Any) -> bool:
+    def _valid_cancel(self, value: Any, *, terminal: bool = False) -> bool:
+        fields: tuple[str, ...] = _TERMINAL_RECEIPT if terminal else _CANCEL_RECEIPT
+        domain = (
+            b"screen-history-cancel-terminal-v1\0" if terminal
+            else b"screen-history-cancel-receipt-v1\0"
+        )
         return (
             isinstance(value, dict)
-            and value.keys() == {*_CANCEL_RECEIPT, "signature"}
+            and value.keys() == {*fields, "signature"}
             and self._matches_start_fields(value)
             and _matches(_IDENTIFIER, value["operationId"])
             and _matches(_HEX32, value["intentSha256"])
             and _matches(_UUID4, value["issuerEpoch"])
             and value["result"] == "handler_returned"
-            and _verify_signature(
-                self.issuer, b"screen-history-cancel-receipt-v1\0",
-                _CANCEL_RECEIPT, value
-            )
+            and (not terminal or (
+                _matches(_HEX32, value["configDigest"])
+                and _matches(_HEX32, value["planDigest"])
+                and _matches(_IDENTIFIER, value["sourceEpoch"])
+                and _matches(_UUID4, value["deviceEpoch"])
+                and _matches(_HEX32, value["heatIntentSha256"])
+                and value["motion"] == "fenced_stopped"
+                and value["heat"] == "extruder=0,heater_bed=0"
+                and _matches(_UUID4, value["cleanupId"])
+                and value["residual"] == "none"
+            ))
+            and _verify_signature(self.issuer, domain, fields, value)
         )
 
     async def record_cancel_receipt(self, receipt: Any) -> bool:
-        if not self._valid_cancel(receipt):
+        return await self._save_cancel(receipt, terminal=False)
+
+    async def record_cancel_terminal(self, receipt: Any) -> bool:
+        return await self._save_cancel(receipt, terminal=True)
+
+    async def _save_cancel(self, receipt: Any, *, terminal: bool) -> bool:
+        if not self._valid_cancel(receipt, terminal=terminal):
             return False
         value = dict(receipt)
 
@@ -350,6 +399,20 @@ class HistoryAssociation:
                     conn, row["job_id"], row["row_id"], generation
                 ) is None:
                     return False
+                if terminal:
+                    handler = self._read_handler(conn, row["row_id"], value, True)
+                    if handler is None or any(
+                        value[key] != handler[key] for key in _CANCEL_RECEIPT
+                    ):
+                        return False
+                    cursor = conn.execute(
+                        f"INSERT INTO {TERMINAL_TABLE} "
+                        "(row_id, operation_id, cleanup_id, receipt) "
+                        "VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
+                        (row["row_id"], value["operationId"], value["cleanupId"],
+                         json.dumps(value))
+                    )
+                    return cursor.rowcount == 1
                 cursor = conn.execute(
                     f"UPDATE {CANCEL_TABLE} SET receipt = ? WHERE row_id = ? "
                     "AND start_fingerprint = ? AND receipt IS NULL",
@@ -358,6 +421,34 @@ class HistoryAssociation:
                 return cursor.rowcount == 1
 
         return await self.database.queue_sql_callback(save)
+
+    def _read_handler(
+        self, conn: sqlite3.Connection, row_id: str, binding: dict[str, str],
+        require_cancelled: bool
+    ) -> dict[str, str] | None:
+        row = conn.execute(
+            "SELECT c.start_fingerprint, c.receipt, j.filename, j.status "
+            f"FROM {CANCEL_TABLE} AS c JOIN {BINDINGS_TABLE} AS b USING(row_id) "
+            f"JOIN {self.history_table} AS j "
+            f"ON j.{HISTORY_ROW_ID} = c.row_id AND j.job_id = b.job_id "
+            "WHERE c.row_id = ? AND c.receipt IS NOT NULL", (row_id,)
+        ).fetchone()
+        if row is None or (require_cancelled and row["status"] != "cancelled"):
+            return None
+        try:
+            receipt = json.loads(row["receipt"])
+        except (ValueError, TypeError, RecursionError):
+            return None
+        if (
+            not self._valid_cancel(receipt)
+            or receipt["filename"] != row["filename"]
+            or _start_fingerprint(receipt) != row["start_fingerprint"]
+            or any(receipt[key] != binding[key] for key in (
+                "databaseGeneration", "backendEpoch", "taskId", "startId", "operationId"
+            ))
+        ):
+            return None
+        return receipt
 
     def read_jobs(
         self, conn: sqlite3.Connection, sql: str, args: list[Any]
@@ -420,6 +511,14 @@ class HistoryAssociation:
         return job_id
 
     async def _handle_cancel_proof(self, request: WebRequest) -> dict[str, str]:
+        return await self._cancel_proof(request, terminal=False)
+
+    async def _handle_terminal_proof(self, request: WebRequest) -> dict[str, str]:
+        return await self._cancel_proof(request, terminal=True)
+
+    async def _cancel_proof(
+        self, request: WebRequest, *, terminal: bool
+    ) -> dict[str, str]:
         args = dict(request.get_args())
         operation = args.pop("operationId", None)
         if not _matches(_IDENTIFIER, operation):
@@ -427,33 +526,44 @@ class HistoryAssociation:
         job_id = self._challenge_job(args)
 
         def prove(conn: sqlite3.Connection) -> dict[str, str]:
-            binding = self._binding(conn, job_id, args)
-            row = conn.execute(
-                f"SELECT start_fingerprint, receipt FROM {CANCEL_TABLE} "
-                "WHERE row_id = ? AND receipt IS NOT NULL", (args["rowId"],)
-            ).fetchone()
             unavailable = self.server.error("Cancellation receipt unavailable", 404)
-            if row is None:
+            if conn.in_transaction:
                 raise unavailable
-            try:
-                receipt = json.loads(row["receipt"])
-            except (ValueError, TypeError):
-                raise unavailable from None
-            if (
-                not self._valid_cancel(receipt)
-                or receipt["operationId"] != operation
-                or _start_fingerprint(receipt) != row["start_fingerprint"]
-                or any(receipt[key] != binding[key] for key in (
-                    "databaseGeneration", "backendEpoch", "taskId", "startId"
-                ))
-            ):
-                raise unavailable
-            binding.update({key: receipt[key] for key in _CANCEL_FIELDS})
-            message = _message(
-                b"screen-history-cancel-proof-v1\0",
-                (*_PROOF_FIELDS, "backendEpoch", "taskId", "startId", *_CANCEL_FIELDS),
-                binding
-            )
+            # Both receipts and the live job must share one committed snapshot.
+            conn.execute("BEGIN")
+            with conn:
+                binding = self._binding(conn, job_id, args)
+                binding["operationId"] = operation
+                handler = self._read_handler(conn, args["rowId"], binding, terminal)
+                if handler is None:
+                    raise unavailable
+                binding.update({key: handler[key] for key in _CANCEL_FIELDS})
+                fields: tuple[str, ...] = _CANCEL_PROOF
+                domain = b"screen-history-cancel-proof-v1\0"
+                if terminal:
+                    row = conn.execute(
+                        f"SELECT cleanup_id, receipt FROM {TERMINAL_TABLE} "
+                        "WHERE row_id = ? AND operation_id = ?",
+                        (args["rowId"], operation)
+                    ).fetchone()
+                    if row is None:
+                        raise unavailable
+                    try:
+                        receipt = json.loads(row["receipt"])
+                    except (ValueError, TypeError, RecursionError):
+                        raise unavailable from None
+                    if (
+                        not self._valid_cancel(receipt, terminal=True)
+                        or receipt["cleanupId"] != row["cleanup_id"]
+                        or any(receipt[k] != handler[k] for k in _CANCEL_RECEIPT)
+                    ):
+                        raise unavailable
+                    fields = _TERMINAL_PROOF
+                    domain = b"screen-history-cancel-terminal-proof-v1\0"
+                    binding.update({key: receipt[key] for key in (
+                        "filename", "fileSha256", *_TERMINAL_FIELDS
+                    )})
+            message = _message(domain, fields, binding)
             binding["signature"] = _base64url(self.signer.signature(message))
             return binding
 

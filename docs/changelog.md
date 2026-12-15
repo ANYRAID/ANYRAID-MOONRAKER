@@ -12,6 +12,9 @@ The format is based on [Keep a Changelog].
   answer challenges for the current row. See the [configuration and protocol](external_api/history.md#signed-screen-history-association).
   The history table upgrade is opt-in. Signed starts record the requesting
   user from a matching receipt even when the response arrives late.
+- The isolated SCREEN bridge can store a separate signed cancellation outcome
+  and [verify it after a restart](external_api/history.md#isolated-cancellation-outcomes).
+  A cancellation handler returning still proves only that the handler ran.
 
 ## [0.11.0] - 2026-08-25
 

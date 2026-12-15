@@ -558,3 +558,47 @@ The isolated bridge exercises this path. Ordinary cancellation does not
 produce this receipt. A returned handler cannot establish that motion stopped,
 heater targets reached zero or cleanup completed. Missing evidence leaves
 the operation unresolved. Do not retry a control request to obtain a receipt.
+
+### Isolated cancellation outcomes
+
+The isolated bridge may submit a second issuer-signed receipt through the
+internal `record_cancel_terminal` method. There is no public write endpoint.
+The issuer signs the twelve cancellation receipt fields in the order above,
+including `result=handler_returned`, followed by these nine strings.
+
+```text
+configDigest, planDigest, sourceEpoch, deviceEpoch, heatIntentSha256, motion, heat, cleanupId, residual
+```
+
+Use domain `screen-history-cancel-terminal-v1` with the same NUL separator,
+UTF-8 array encoding and signature format as the cancellation receipt.
+The configuration, plan and heat-clear dispatch digests each use 64 lowercase
+hexadecimal characters. The source epoch uses 1 to 128 ASCII letters, digits,
+underscores or hyphens. The device epoch and cleanup ID are lowercase UUIDv4
+strings. The only accepted observations are `motion=fenced_stopped`,
+`heat=extruder=0,heater_bed=0` and `residual=none`. Both heater targets must
+be present. Zero targets do not imply that either heater has cooled down.
+
+Registration adds the separate `screen_history_cancel_terminals` table when
+history association is enabled. Each insert requires a committed handler
+receipt with identical signed fields and a matching, cancelled history row.
+Moonraker checks the file identity, database generation and both issuer
+signatures. The row ID, operation ID and cleanup ID must each be unused.
+Concurrent submissions can commit only once. Deleting the job invalidates
+its proof and leaves the identifiers consumed. An interrupted transaction
+does not turn an existing handler receipt into a terminal outcome.
+
+POST the same six fields as the cancellation receipt challenge to
+`/server/history/cancel_terminal` with a fresh challenge. The read-only
+response signs the twelve cancellation proof fields in order, followed by
+`filename`, `fileSha256` and the nine strings above. The proof domain is
+`screen-history-cancel-terminal-proof-v1`. The server checks the current
+binding, cancelled row and both receipts in one database snapshot. A managed
+restore invalidates the previous generation. An older installation's handler
+receipt alone remains insufficient.
+
+Readers must verify the challenge and proof against the pinned authority and
+compare all identities and digests with the original start and dispatches.
+Missing or inconsistent evidence leaves the outcome unknown. The observations
+describe the isolated executor only. They cannot establish physical motion,
+temperature, elapsed stopping time or readiness for a new job.
